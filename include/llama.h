@@ -548,6 +548,14 @@ extern "C" {
                                    FILE * file,
               struct llama_model_params   params);
 
+    // Load a model from a callback that reads the GGUF bytes, e.g. to decrypt the model in memory
+    // The whole model is read during this call (no mmap or lazy reads), a short read fails the load
+    LLAMA_API struct llama_model * llama_model_load_from_callback(
+                 gguf_reader_callback_t   callback,
+                                   void * userdata,
+                               uint64_t   size,
+              struct llama_model_params   params);
+
     // Load a model from multiple splits (support custom naming scheme)
     // The paths must be in the correct order
     LLAMA_API struct llama_model * llama_model_load_from_splits(

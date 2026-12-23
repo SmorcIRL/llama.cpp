@@ -966,12 +966,29 @@ static std::string get_tmp_gguf_path() {
     return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
 }
 
+struct callback_source {
+    const uint8_t * data;
+    size_t          size;
+    size_t          n_readable;
+};
+
+static size_t read_callback_source(void * userdata, void * output, uint64_t offset, size_t len) {
+    const callback_source * src = (const callback_source *) userdata;
+    if (offset >= src->n_readable) {
+        return 0;
+    }
+    const size_t n = std::min<uint64_t>(len, src->n_readable - offset);
+    memcpy(output, src->data + offset, n);
+    return n;
+}
+
 static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
-    GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
+        callback_source * src = nullptr) {
+    GGML_ASSERT((gguf_ctx != nullptr) + (file != nullptr) + (src != nullptr) == 1);
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
@@ -981,9 +998,16 @@ static llama_model_ptr get_model(
     model_params.tensor_buft_overrides = tensor_buft_overrides;
 
     tensor_data_params tensor_params = { seed, stdev, pos_invariant };
-    llama_model_ptr model(gguf_ctx != nullptr ?
-        llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params) :
-        llama_model_load_from_file_ptr(file, model_params));
+    llama_model_ptr model;
+    if (gguf_ctx != nullptr) {
+        model.reset(llama_model_init_from_user(gguf_ctx, set_tensor_data, &tensor_params, model_params));
+    } else if (file != nullptr) {
+        model.reset(llama_model_load_from_file_ptr(file, model_params));
+    } else {
+        // must be ignored, lazy reads need a mapped file
+        model_params.lazy_mode = LLAMA_LAZY_MODE_ON;
+        model.reset(llama_model_load_from_callback(read_callback_source, src, src->size, model_params));
+    }
     if (!model) {
         throw std::runtime_error("failed to create llama model");
     }
@@ -994,8 +1018,9 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0) {
-    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0,
+        callback_source * src = nullptr) {
+    llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides, false, src);
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = 0;
@@ -1666,6 +1691,27 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 }
                             }
                         }
+
+                        std::vector<uint8_t> data(std::filesystem::file_size(path));
+                        fseek(file, 0, SEEK_SET);
+                        GGML_ASSERT(fread(data.data(), 1, data.size(), file) == data.size());
+                        callback_source src        = { data.data(), data.size(), data.size() };
+                        callback_source src_broken = { data.data(), data.size(), data.size() / 2 };
+                        {
+                            auto model_and_ctx_cb = get_model_and_ctx(nullptr, nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, &src);
+                            if (get_logits(model_and_ctx_cb.first.get(), model_and_ctx_cb.second.get(), tokens, encode) != logits_dev) {
+                                test_ok = false;
+                                status_roundtrip = "\033[1;31mFAIL\033[0m (callback)";
+                            }
+                        }
+                        ud.verbosity = LOG_LEVEL_OUTPUT; // must fail, mute the expected error log
+                        try {
+                            get_model(nullptr, nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, nullptr, false, &src_broken);
+                            test_ok = false;
+                            status_roundtrip = "\033[1;31mFAIL\033[0m (short read)";
+                        } catch (const std::runtime_error &) {
+                        }
+                        ud.verbosity = verbosity;
 
                         fclose(file);
                         std::filesystem::remove(path);

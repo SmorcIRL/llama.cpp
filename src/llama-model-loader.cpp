@@ -533,6 +533,32 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
     template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
 
+struct llama_model_reader_buf {
+    const llama_model_reader * reader;
+    std::vector<uint8_t>       data;
+    uint64_t                   offs;
+    size_t                     n_read;
+};
+
+// gguf reads one field at a time, serve its small reads from a buffer
+static size_t llama_model_reader_buf_read(void * userdata, void * output, uint64_t offset, size_t len) {
+    auto & buf = *(llama_model_reader_buf *) userdata;
+    const llama_model_reader & reader = *buf.reader;
+
+    const bool in_buf = offset >= buf.offs && offset + len <= buf.offs + buf.n_read;
+    if (!in_buf) {
+        if (len >= buf.data.size()) {
+            return reader.callback(reader.userdata, output, offset, len);
+        }
+        const size_t n_want = std::min<uint64_t>(buf.data.size(), reader.size - offset);
+        buf.offs   = offset;
+        buf.n_read = std::min(n_want, reader.callback(reader.userdata, buf.data.data(), offset, n_want));
+    }
+
+    const size_t n = std::min<uint64_t>(len, buf.offs + buf.n_read - offset);
+    memcpy(output, buf.data.data() + (offset - buf.offs), n);
+    return n;
+}
 
 llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
@@ -541,6 +567,7 @@ llama_model_loader::llama_model_loader(
         const std::string & fname,
         std::vector<std::string> & splits,
         FILE * file,
+        const llama_model_reader * reader,
         llama_load_mode load_mode,
         bool check_tensors,
         bool no_alloc,
@@ -759,17 +786,22 @@ llama_model_loader::llama_model_loader(
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
         }
-    } else if (file != nullptr) {
+    } else if (file != nullptr || reader != nullptr) {
         struct ggml_context * ctx = NULL;
         struct gguf_init_params params = {
             /*.no_alloc = */ true,
             /*.ctx      = */ &ctx,
         };
 
-        metadata_ptr.reset(gguf_init_from_file_ptr(file, params));
+        if (file != nullptr) {
+            metadata_ptr.reset(gguf_init_from_file_ptr(file, params));
+        } else {
+            llama_model_reader_buf buf = { reader, std::vector<uint8_t>(1*MiB), 0, 0 };
+            metadata_ptr.reset(gguf_init_from_callback(llama_model_reader_buf_read, &buf, 0, reader->size, params));
+        }
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
-            throw std::runtime_error(format("%s: failed to load model from file pointer", __func__));
+            throw std::runtime_error(format("%s: failed to load model from %s", __func__, file != nullptr ? "file pointer" : "callback"));
         }
 
         // mmap places tensors at their file offsets, so an embedded GGUF must be aligned in the file too
@@ -782,7 +814,7 @@ llama_model_loader::llama_model_loader(
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
-        files.emplace_back(new llama_file(file));
+        files.emplace_back(file != nullptr ? new llama_file(file) : new llama_file(reader->callback, reader->userdata, reader->size));
         contexts.emplace_back(ctx);
 
         // Save tensors data offset info of the main file.
@@ -806,8 +838,9 @@ llama_model_loader::llama_model_loader(
 
     fver = (enum llama_fver) gguf_get_version(metadata);
 
+    const char * source = reader != nullptr ? "(callback)" : "(file*)";
     LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
-            __func__, n_kv, n_tensors, fname.empty() ? "(file*)" : fname.c_str(), llama_file_version_name(fver));
+            __func__, n_kv, n_tensors, fname.empty() ? source : fname.c_str(), llama_file_version_name(fver));
 
     // determine file type based on the number of tensors for each quantization and print meta data
     // TODO: make optional
