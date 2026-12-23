@@ -27,6 +27,12 @@ enum llama_fver {
 
 const char * llama_file_version_name(llama_fver version);
 
+struct llama_model_reader {
+    gguf_reader_callback_t callback;
+    void *                 userdata;
+    uint64_t               size;
+};
+
 struct llama_model_loader {
     // Holds information on a model weight
     struct llama_tensor_weight {
@@ -190,6 +196,7 @@ struct llama_model_loader {
         const std::string & fname,
         std::vector<std::string> & splits, // optional, only need if the split does not follow naming scheme
         FILE * file,
+        const llama_model_reader * reader,
         llama_load_mode load_mode,
         bool check_tensors,
         bool no_alloc,

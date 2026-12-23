@@ -628,6 +628,15 @@ struct llama_file::impl {
     std::string fname;
 #endif
 
+    impl(gguf_reader_callback_t read_cb, void * read_cb_ud, size_t size) : size(size), read_cb(read_cb), read_cb_ud(read_cb_ud) {}
+
+    void read_raw_cb(void * ptr, size_t len) {
+        if (len > 0 && read_cb(read_cb_ud, ptr, read_cb_pos, len) != len) {
+            throw std::runtime_error(format("read error: callback failed to read %zu bytes at offset %zu", len, read_cb_pos));
+        }
+        read_cb_pos += len;
+    }
+
     size_t read_alignment() const {
         return alignment;
     }
@@ -637,6 +646,10 @@ struct llama_file::impl {
     FILE * fp{};
     size_t size{};
     bool owns_fp = true;
+
+    gguf_reader_callback_t read_cb     = nullptr;
+    void *                 read_cb_ud  = nullptr;
+    size_t                 read_cb_pos = 0;
 };
 
 llama_file::llama_file(const char * fname, const char * mode, const bool use_direct_io) :
@@ -644,9 +657,12 @@ llama_file::llama_file(const char * fname, const char * mode, const bool use_dir
 
 llama_file::llama_file(FILE * file) : pimpl(std::make_unique<impl>(file)) {}
 
+llama_file::llama_file(gguf_reader_callback_t read_cb, void * read_cb_ud, size_t size) :
+    pimpl(std::make_unique<impl>(read_cb, read_cb_ud, size)) {}
+
 llama_file::~llama_file() = default;
 
-size_t llama_file::tell() const { return pimpl->tell(); }
+size_t llama_file::tell() const { return pimpl->read_cb ? pimpl->read_cb_pos : pimpl->tell(); }
 size_t llama_file::size() const { return pimpl->size; }
 
 size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
@@ -669,9 +685,30 @@ int llama_file::file_id() const {
 #endif
 }
 
-void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
-void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
-void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
+void llama_file::seek(size_t offset, int whence) const {
+    if (pimpl->read_cb) {
+        GGML_ASSERT(whence == SEEK_SET);
+        pimpl->read_cb_pos = offset;
+    } else {
+        pimpl->seek(offset, whence);
+    }
+}
+
+void llama_file::read_raw(void * ptr, size_t len) {
+    if (pimpl->read_cb) {
+        pimpl->read_raw_cb(ptr, len);
+    } else {
+        pimpl->read_raw(ptr, len);
+    }
+}
+
+void llama_file::read_raw_unsafe(void * ptr, size_t len) {
+    if (pimpl->read_cb) {
+        pimpl->read_raw_cb(ptr, len);
+    } else {
+        pimpl->read_raw_unsafe(ptr, len);
+    }
+}
 
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
