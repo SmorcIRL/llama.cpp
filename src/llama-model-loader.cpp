@@ -1876,6 +1876,25 @@ bool llama_model_loader::load_all_data(
         return backend;
     }(__func__);
 
+    // free temporary resources used for async uploads, also when a read fails or the load is cancelled:
+    // the uploads must complete before the caller frees the buffers they write to
+    struct upload_cleanup {
+        ggml_backend_t backend;
+        std::vector<ggml_backend_event_t>  & events;
+        std::vector<ggml_backend_buffer_t> & host_buffers;
+
+        ~upload_cleanup() {
+            for (auto * event : events) {
+                ggml_backend_event_synchronize(event);
+                ggml_backend_event_free(event);
+            }
+            for (auto * buf : host_buffers) {
+                ggml_backend_buffer_free(buf);
+            }
+            ggml_backend_free(backend);
+        }
+    } upload_cleanup { upload_backend, events, host_buffers };
+
     if (upload_backend) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
             ggml_backend_dev_name(ggml_backend_get_device(upload_backend)),
@@ -2055,16 +2074,6 @@ bool llama_model_loader::load_all_data(
 
         size_done += n_size;
     }
-
-    // free temporary resources used for async uploads
-    for (auto * event : events) {
-        ggml_backend_event_synchronize(event);
-        ggml_backend_event_free(event);
-    }
-    for (auto * buf : host_buffers) {
-        ggml_backend_buffer_free(buf);
-    }
-    ggml_backend_free(upload_backend);
 
     // check validation results
     bool validation_failed = false;
